@@ -9,8 +9,10 @@ LOCALSTACK_CONTAINER := hpg-localstack
 AWS_REGION := ap-southeast-1
 
 TERRAFORM_DIR := infra/terraform
+GO_SERVICE_DIR := services/edge-gateway-go
+SQS_QUEUE_URL ?= http://sqs.ap-southeast-1.localhost.localstack.cloud:4566/000000000000/payment-requests
 
-.PHONY: up tf-init tf-apply verify down
+.PHONY: up tf-init tf-apply verify down test-go run-go
 
 up:
 	$(COMPOSE) up -d
@@ -51,3 +53,14 @@ verify:
 
 down:
 	$(COMPOSE) down -v
+
+test-go:
+	cd $(GO_SERVICE_DIR) && go test -race -v ./...
+
+run-go:
+	cd $(GO_SERVICE_DIR) && \
+	  REDIS_ADDR=localhost:6379 \
+	  AWS_ENDPOINT=http://localhost:4566 \
+	  AWS_REGION=$(AWS_REGION) \
+	  SQS_QUEUE_URL=$(SQS_QUEUE_URL) \
+	  go run ./cmd/server
