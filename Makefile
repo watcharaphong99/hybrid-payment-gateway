@@ -10,9 +10,11 @@ AWS_REGION := ap-southeast-1
 
 TERRAFORM_DIR := infra/terraform
 GO_SERVICE_DIR := services/edge-gateway-go
+JAVA_SERVICE_DIR := services/core-ledger-java
+MAVEN := $(if $(wildcard $(JAVA_SERVICE_DIR)/mvnw),./mvnw,mvn)
 SQS_QUEUE_URL ?= http://sqs.ap-southeast-1.localhost.localstack.cloud:4566/000000000000/payment-requests
 
-.PHONY: up tf-init tf-apply verify down test-go run-go
+.PHONY: up tf-init tf-apply verify down test-go run-go test-java run-java
 
 up:
 	$(COMPOSE) up -d
@@ -64,3 +66,14 @@ run-go:
 	  AWS_REGION=$(AWS_REGION) \
 	  SQS_QUEUE_URL=$(SQS_QUEUE_URL) \
 	  go run ./cmd/server
+
+test-java:
+	cd $(JAVA_SERVICE_DIR) && $(MAVEN) test
+
+run-java:
+	cd $(JAVA_SERVICE_DIR) && \
+	  POSTGRES_HOST_PORT=15432 \
+	  AWS_ENDPOINT=http://localhost:4566 \
+	  AWS_REGION=$(AWS_REGION) \
+	  SQS_QUEUE_URL=$(SQS_QUEUE_URL) \
+	  $(MAVEN) spring-boot:run
