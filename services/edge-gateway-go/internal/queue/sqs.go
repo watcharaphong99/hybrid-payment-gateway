@@ -29,7 +29,16 @@ type SQSProducer struct {
 
 // NewSQSProducer builds an SQS client with a custom base endpoint for LocalStack.
 func NewSQSProducer(ctx context.Context, region, endpoint, queueURL string) (*SQSProducer, error) {
-	httpClient := &http.Client{Timeout: defaultAWSRequestTimeout}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 200
+	transport.MaxIdleConnsPerHost = 200
+	transport.MaxConnsPerHost = 200
+	transport.IdleConnTimeout = 90 * time.Second
+
+	httpClient := &http.Client{
+		Timeout:   defaultAWSRequestTimeout,
+		Transport: transport,
+	}
 
 	cfg, err := awsconfig.LoadDefaultConfig(ctx,
 		awsconfig.WithRegion(region),

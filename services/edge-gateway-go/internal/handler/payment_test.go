@@ -121,7 +121,13 @@ func (m *mockProducer) calls() int {
 }
 
 func newTestHandler(st *mockStore, prod *mockProducer) *PaymentHandler {
-	return NewPaymentHandler(st, prod, config.Config{RateLimitRPS: 100}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return NewPaymentHandler(
+		st,
+		prod,
+		config.Config{RateLimitRPS: 100},
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		nil,
+	)
 }
 
 func postPayment(t *testing.T, h *PaymentHandler, idemKey string, body string) *httptest.ResponseRecorder {

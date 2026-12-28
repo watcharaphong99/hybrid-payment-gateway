@@ -14,7 +14,14 @@ JAVA_SERVICE_DIR := services/core-ledger-java
 MAVEN := $(if $(wildcard $(JAVA_SERVICE_DIR)/mvnw),./mvnw,mvn)
 SQS_QUEUE_URL ?= http://sqs.ap-southeast-1.localhost.localstack.cloud:4566/000000000000/payment-requests
 
-.PHONY: up tf-init tf-apply verify down test-go run-go test-java run-java
+DASHBOARD_DIR := dashboard
+DASHBOARD_PORT ?= 3000
+LOADTEST_DIR := loadtest
+TARGET_URL ?= http://localhost:18080/v1/payments
+# k6 in Docker on macOS cannot use localhost; host.docker.internal reaches the host gateway.
+K6_DOCKER_TARGET_URL ?= http://host.docker.internal:18080/v1/payments
+
+.PHONY: up tf-init tf-apply verify down test-go run-go test-java run-java dashboard run-dashboard loadtest chaos-test
 
 up:
 	$(COMPOSE) up -d
@@ -77,3 +84,21 @@ run-java:
 	  AWS_REGION=$(AWS_REGION) \
 	  SQS_QUEUE_URL=$(SQS_QUEUE_URL) \
 	  $(MAVEN) spring-boot:run
+
+dashboard run-dashboard:
+	@echo "Dashboard at http://localhost:$(DASHBOARD_PORT) (set ledger URL to :8081, edge to :8080 or :18080)"
+	cd $(DASHBOARD_DIR) && python3 -m http.server $(DASHBOARD_PORT)
+
+loadtest:
+	@if command -v k6 >/dev/null 2>&1; then \
+	  TARGET_URL="$(TARGET_URL)" k6 run $(LOADTEST_DIR)/payment-load.js; \
+	else \
+	  echo "k6 not found; using grafana/k6 Docker image (TARGET_URL=$(K6_DOCKER_TARGET_URL))"; \
+	  docker run --rm -v "$(CURDIR)/$(LOADTEST_DIR):/loadtest" \
+	    -e TARGET_URL="$(K6_DOCKER_TARGET_URL)" \
+	    grafana/k6 run /loadtest/payment-load.js; \
+	fi
+
+chaos-test:
+	chmod +x $(LOADTEST_DIR)/chaos-test.sh
+	TARGET_URL="$(TARGET_URL)" POSTGRES_HOST_PORT=15432 $(LOADTEST_DIR)/chaos-test.sh

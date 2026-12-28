@@ -16,6 +16,7 @@ public record HybridProperties(
 
     public record Sqs(
             String queueUrl,
+            String dlqQueueUrl,
             int waitTimeSeconds,
             int maxNumberOfMessages,
             int visibilityTimeoutSeconds

@@ -12,6 +12,7 @@ import (
 
 	"github.com/hybrid-payment-gateway/edge-gateway-go/internal/config"
 	"github.com/hybrid-payment-gateway/edge-gateway-go/internal/handler"
+	"github.com/hybrid-payment-gateway/edge-gateway-go/internal/metrics"
 	"github.com/hybrid-payment-gateway/edge-gateway-go/internal/queue"
 	"github.com/hybrid-payment-gateway/edge-gateway-go/internal/store"
 )
@@ -45,8 +46,10 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	payments := handler.NewPaymentHandler(redisStore, producer, cfg, log)
+	collector := metrics.NewCollector()
+	payments := handler.NewPaymentHandler(redisStore, producer, cfg, log, collector)
 	payments.RegisterRoutes(mux)
+	handler.NewMetricsHandler(collector).RegisterRoutes(mux)
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,

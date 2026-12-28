@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hybrid-payment-gateway/edge-gateway-go/internal/config"
+	"github.com/hybrid-payment-gateway/edge-gateway-go/internal/metrics"
 	"github.com/hybrid-payment-gateway/edge-gateway-go/internal/model"
 	"github.com/hybrid-payment-gateway/edge-gateway-go/internal/queue"
 	"github.com/hybrid-payment-gateway/edge-gateway-go/internal/store"
@@ -33,6 +34,7 @@ type PaymentHandler struct {
 	producer queue.PaymentProducer
 	cfg      config.Config
 	log      *slog.Logger
+	metrics  *metrics.Collector
 }
 
 // NewPaymentHandler wires dependencies for payment routes.
@@ -41,12 +43,14 @@ func NewPaymentHandler(
 	producer queue.PaymentProducer,
 	cfg config.Config,
 	log *slog.Logger,
+	collector *metrics.Collector,
 ) *PaymentHandler {
 	return &PaymentHandler{
 		store:    st,
 		producer: producer,
 		cfg:      cfg,
 		log:      log,
+		metrics:  collector,
 	}
 }
 
@@ -72,41 +76,58 @@ func (h *PaymentHandler) healthz(w http.ResponseWriter, r *http.Request) {
 func (h *PaymentHandler) createPayment(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	defer r.Body.Close()
+	start := time.Now()
+	outcome := "server_error"
+	phases := metrics.PaymentPhases{}
+	defer func() {
+		if h.metrics != nil {
+			h.metrics.RecordPayment(outcome, time.Since(start), phases)
+		}
+	}()
 
 	idemKey := strings.TrimSpace(r.Header.Get(headerIdempotencyKey))
 	if idemKey == "" {
+		outcome = "client_error"
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "Idempotency-Key header is required"})
 		return
 	}
 	if len(idemKey) > maxIdempotencyLen {
+		outcome = "client_error"
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "Idempotency-Key must be at most 64 characters"})
 		return
 	}
 
 	body, err := readLimitedBody(r.Body, maxBodyBytes)
 	if err != nil {
+		outcome = "client_error"
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 		return
 	}
 
 	var req model.PaymentRequest
 	if err := json.Unmarshal(body, &req); err != nil {
+		outcome = "client_error"
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid JSON body"})
 		return
 	}
 
 	if err := validatePaymentRequest(&req); err != nil {
+		outcome = "client_error"
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 		return
 	}
 
+	rateLimitStart := time.Now()
 	allowed, err := h.store.AllowPayment(ctx, req.FromAccountID, h.cfg.RateLimitRPS)
+	phases.RateLimit = time.Since(rateLimitStart)
 	if err != nil {
 		h.log.Error("rate limit check failed", slog.String("error", err.Error()))
+		outcome = "server_error"
 		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "rate limiter unavailable"})
 		return
 	}
 	if !allowed {
+		outcome = "rate_limited"
 		writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "rate limit exceeded"})
 		return
 	}
@@ -119,17 +140,22 @@ func (h *PaymentHandler) createPayment(w http.ResponseWriter, r *http.Request) {
 	}.Marshal()
 	if err != nil {
 		h.log.Error("marshal idempotency record", slog.String("error", err.Error()))
+		outcome = "server_error"
 		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal error"})
 		return
 	}
 
+	idemStart := time.Now()
 	existing, claimed, err := h.store.ClaimIdempotency(ctx, idemKey, processingRecord, idempotencyTTL)
+	phases.Idempotency = time.Since(idemStart)
 	if err != nil {
 		h.log.Error("idempotency claim failed", slog.String("error", err.Error()))
+		outcome = "server_error"
 		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "idempotency store unavailable"})
 		return
 	}
 	if !claimed {
+		outcome = "duplicate"
 		h.respondExistingIdempotency(w, existing)
 		return
 	}
@@ -147,16 +173,20 @@ func (h *PaymentHandler) createPayment(w http.ResponseWriter, r *http.Request) {
 	opCtx, opCancel := context.WithTimeout(context.WithoutCancel(ctx), sideEffectTimeout)
 	defer opCancel()
 
+	sqsStart := time.Now()
 	if err := h.producer.PublishPayment(opCtx, msg); err != nil {
 		h.log.Error("sqs publish failed",
 			slog.String("transaction_id", transactionID),
 			slog.String("error", err.Error()),
 		)
 		h.releaseIdempotencyKey(idemKey, processingRecord)
+		outcome = "server_error"
 		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "message broker unavailable"})
 		return
 	}
+	phases.SqsSend = time.Since(sqsStart)
 
+	markStart := time.Now()
 	accepted := model.PaymentResponse{
 		TransactionID: transactionID,
 		Status:        model.StatusProcessing,
@@ -180,7 +210,9 @@ func (h *PaymentHandler) createPayment(w http.ResponseWriter, r *http.Request) {
 			)
 		}
 	}
+	phases.Idempotency += time.Since(markStart)
 
+	outcome = "accepted"
 	writeJSON(w, http.StatusAccepted, accepted)
 }
 

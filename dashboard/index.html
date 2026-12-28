@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HPG Live Ledger Monitor</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            surface: '#0f1419',
+            panel: '#151b23',
+            accent: '#22d3ee',
+            danger: '#f43f5e',
+            ok: '#34d399',
+          },
+          fontFamily: { sans: ['"IBM Plex Sans"', 'system-ui', 'sans-serif'], mono: ['"IBM Plex Mono"', 'monospace'] },
+        },
+      },
+    };
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-surface text-slate-100 min-h-screen antialiased">
+  <div id="root"></div>
+  <script type="text/plain" id="dashboard-source">
+    const { useState, useEffect, useRef } = React;
+
+    const DEFAULT_LEDGER = 'http://localhost:8081';
+    const DEFAULT_EDGE = 'http://localhost:8080';
+    const EXPECTED_MINOR = 50_000_000;
+    const HISTORY_LEN = 60;
+
+    const fmtMinor = (minor) =>
+      (minor / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+    const fmtTime = (iso) => {
+      if (!iso) return '—';
+      try {
+        return new Date(iso).toLocaleTimeString();
+      } catch {
+        return iso;
+      }
+    };
+
+    function Kpi({ label, value, hint, tone = 'default' }) {
+      const ring =
+        tone === 'ok' ? 'ring-ok/40' : tone === 'danger' ? 'ring-danger/40' : 'ring-white/10';
+      return (
+        <div className={`rounded-2xl bg-panel/80 backdrop-blur border border-white/5 p-4 ring-1 ${ring}`}>
+          <p className="text-xs uppercase tracking-wider text-slate-400">{label}</p>
+          <p className="mt-2 text-2xl font-semibold tabular-nums">{value}</p>
+          {hint && <p className="mt-1 text-xs text-slate-500">{hint}</p>}
+        </div>
+      );
+    }
+
+    function StatusPill({ ok, label }) {
+      return (
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${
+            ok ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'
+          }`}
+        >
+          <span className={`h-1.5 w-1.5 rounded-full ${ok ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`} />
+          {label}
+        </span>
+      );
+    }
+
+    function App() {
+      const [ledgerUrl, setLedgerUrl] = useState(() => localStorage.getItem('hpg_ledger_url') || DEFAULT_LEDGER);
+      const [edgeUrl, setEdgeUrl] = useState(() => localStorage.getItem('hpg_edge_url') || DEFAULT_EDGE);
+      const [ledger, setLedger] = useState(null);
+      const [edge, setEdge] = useState(null);
+      const [ledgerOk, setLedgerOk] = useState(false);
+      const [edgeOk, setEdgeOk] = useState(false);
+      const [history, setHistory] = useState({
+        labels: Array.from({ length: HISTORY_LEN }, (_, i) => `${i - HISTORY_LEN + 1}s`),
+        tps: Array(HISTORY_LEN).fill(0),
+        latency: Array(HISTORY_LEN).fill(0),
+      });
+      const chartRef = useRef(null);
+      const chartInstance = useRef(null);
+
+      useEffect(() => {
+        localStorage.setItem('hpg_ledger_url', ledgerUrl);
+        localStorage.setItem('hpg_edge_url', edgeUrl);
+      }, [ledgerUrl, edgeUrl]);
+
+      useEffect(() => {
+        let cancelled = false;
+        const tick = async () => {
+          const [ledgerRes, edgeRes] = await Promise.allSettled([
+            fetch(`${ledgerUrl.replace(/\/$/, '')}/v1/metrics/dashboard`),
+            fetch(`${edgeUrl.replace(/\/$/, '')}/v1/metrics/dashboard`),
+          ]);
+          if (cancelled) return;
+
+          if (ledgerRes.status === 'fulfilled' && ledgerRes.value.ok) {
+            const data = await ledgerRes.value.json();
+            setLedger(data);
+            setLedgerOk(true);
+            setHistory((prev) => {
+              const tps = [...prev.tps.slice(1), data.ledgerTps ?? 0];
+              const latency = [...prev.latency.slice(1), data.avgLatencyMs ?? 0];
+              return { ...prev, tps, latency };
+            });
+          } else {
+            setLedgerOk(false);
+          }
+
+          if (edgeRes.status === 'fulfilled' && edgeRes.value.ok) {
+            setEdge(await edgeRes.value.json());
+            setEdgeOk(true);
+          } else {
+            setEdgeOk(false);
+          }
+        };
+
+        tick();
+        const id = setInterval(tick, 1000);
+        return () => {
+          cancelled = true;
+          clearInterval(id);
+        };
+      }, [ledgerUrl, edgeUrl]);
+
+      useEffect(() => {
+        if (!chartRef.current) return;
+        if (chartInstance.current) chartInstance.current.destroy();
+
+        chartInstance.current = new Chart(chartRef.current, {
+          type: 'line',
+          data: {
+            labels: history.labels,
+            datasets: [
+              {
+                label: 'Ledger TPS',
+                data: history.tps,
+                borderColor: '#22d3ee',
+                backgroundColor: 'rgba(34, 211, 238, 0.12)',
+                tension: 0.35,
+                fill: true,
+                yAxisID: 'y',
+              },
+              {
+                label: 'Avg latency (ms)',
+                data: history.latency,
+                borderColor: '#a78bfa',
+                backgroundColor: 'rgba(167, 139, 250, 0.08)',
+                tension: 0.35,
+                fill: false,
+                yAxisID: 'y1',
+              },
+            ],
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: { duration: 300 },
+            interaction: { mode: 'index', intersect: false },
+            plugins: {
+              legend: { labels: { color: '#94a3b8' } },
+            },
+            scales: {
+              x: {
+                ticks: { color: '#64748b', maxTicksLimit: 8 },
+                grid: { color: 'rgba(148,163,184,0.08)' },
+              },
+              y: {
+                position: 'left',
+                title: { display: true, text: 'TPS', color: '#94a3b8' },
+                ticks: { color: '#64748b' },
+                grid: { color: 'rgba(148,163,184,0.08)' },
+              },
+              y1: {
+                position: 'right',
+                title: { display: true, text: 'ms', color: '#94a3b8' },
+                ticks: { color: '#64748b' },
+                grid: { drawOnChartArea: false },
+              },
+            },
+          },
+        });
+        return () => chartInstance.current?.destroy();
+      }, [history]);
+
+      const tx = ledger?.transactions;
+      const queues = ledger?.queues;
+      const conservationOk = ledger?.conservationOk ?? false;
+
+      return (
+        <div className="mx-auto max-w-7xl px-4 py-6 space-y-6">
+          <header className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+            <div>
+              <p className="text-sm text-cyan-400/90 font-medium tracking-wide">hybrid-payment-gateway</p>
+              <h1 className="text-3xl font-bold tracking-tight">Live Ledger Monitor</h1>
+              <p className="mt-1 text-sm text-slate-400">Polling every 1s · read-only metrics</p>
+            </div>
+            <div className="flex flex-wrap gap-2 items-center">
+              <StatusPill ok={ledgerOk} label={ledgerOk ? 'Ledger API' : 'Ledger offline'} />
+              <StatusPill ok={edgeOk} label={edgeOk ? 'Edge API' : 'Edge offline'} />
+            </div>
+          </header>
+
+          <section className="grid gap-3 md:grid-cols-2 rounded-2xl border border-white/5 bg-panel/60 p-4">
+            <label className="text-sm space-y-1">
+              <span className="text-slate-400">Ledger metrics URL</span>
+              <input
+                className="w-full rounded-lg bg-black/30 border border-white/10 px-3 py-2 font-mono text-sm"
+                value={ledgerUrl}
+                onChange={(e) => setLedgerUrl(e.target.value)}
+              />
+            </label>
+            <label className="text-sm space-y-1">
+              <span className="text-slate-400">Edge metrics URL</span>
+              <input
+                className="w-full rounded-lg bg-black/30 border border-white/10 px-3 py-2 font-mono text-sm"
+                value={edgeUrl}
+                onChange={(e) => setEdgeUrl(e.target.value)}
+              />
+            </label>
+          </section>
+
+          <div
+            className={`rounded-2xl border px-4 py-3 text-center font-semibold tracking-wide ${
+              conservationOk
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                : 'border-rose-500/50 bg-rose-500/15 text-rose-100'
+            }`}
+          >
+            Conservation of money:{' '}
+            {ledger
+              ? `${fmtMinor(ledger.totalBalanceMinor)} / ${fmtMinor(EXPECTED_MINOR)} THB`
+              : 'waiting for ledger…'}{' '}
+            — {conservationOk ? 'BALANCED' : 'LEAK DETECTED'}
+          </div>
+
+          <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
+            <Kpi label="Completed" value={tx ? tx.completed : '—'} tone="ok" />
+            <Kpi label="Failed" value={tx ? tx.failed : '—'} tone={tx?.failed > 0 ? 'danger' : 'default'} />
+            <Kpi label="Processing" value={tx ? tx.processing : '—'} hint="in-flight DB rows" />
+            <Kpi
+              label="Ledger TPS"
+              value={ledger ? ledger.ledgerTps.toFixed(1) : '—'}
+              hint="COMPLETED / last 1s"
+            />
+            <Kpi
+              label="Queue depth"
+              value={queues ? queues.paymentRequests + queues.paymentRequestsInflight : '—'}
+              hint={
+                queues
+                  ? `DLQ ${queues.paymentDlq} · inflight ${queues.paymentRequestsInflight}`
+                  : 'payment-requests'
+              }
+            />
+            <Kpi label="S3 audit receipts" value={ledger ? ledger.auditReceipts : '—'} />
+            <Kpi
+              label="Edge TPS"
+              value={edge ? edge.edge_tps.toFixed(1) : '—'}
+              hint={edge ? `${edge.accepted} accepted total` : 'enqueue rate'}
+            />
+            <Kpi
+              label="Edge enqueue ms"
+              value={edge ? edge.avg_enqueue_latency_ms.toFixed(1) : '—'}
+              hint="rolling 1s window"
+            />
+          </section>
+
+          <section className="rounded-2xl border border-white/5 bg-panel/70 p-4 h-80">
+            <h2 className="text-sm font-semibold text-slate-300 mb-2">Throughput & latency (60s)</h2>
+            <canvas ref={chartRef} />
+          </section>
+
+          <div className="grid gap-6 lg:grid-cols-2">
+            <section className="rounded-2xl border border-white/5 bg-panel/70 overflow-hidden">
+              <div className="border-b border-white/5 px-4 py-3">
+                <h2 className="font-semibold">Account balances</h2>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="text-left text-slate-400 bg-black/20">
+                    <tr>
+                      <th className="px-4 py-2">Account</th>
+                      <th className="px-4 py-2">Owner</th>
+                      <th className="px-4 py-2 text-right">Balance (THB)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(ledger?.accounts ?? []).map((row) => (
+                      <tr key={row.id} className="border-t border-white/5 hover:bg-white/5">
+                        <td className="px-4 py-2 font-mono text-cyan-300/90">{row.id}</td>
+                        <td className="px-4 py-2 text-slate-300">{row.ownerName}</td>
+                        <td className="px-4 py-2 text-right tabular-nums font-medium">
+                          {fmtMinor(row.balanceMinor)}
+                        </td>
+                      </tr>
+                    ))}
+                    {!ledger?.accounts?.length && (
+                      <tr>
+                        <td colSpan={3} className="px-4 py-6 text-center text-slate-500">
+                          No account data
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section className="rounded-2xl border border-white/5 bg-panel/70 overflow-hidden">
+              <div className="border-b border-white/5 px-4 py-3 flex justify-between items-center">
+                <h2 className="font-semibold">Recent ledger entries</h2>
+                <span className="text-xs text-slate-500">last 10</span>
+              </div>
+              <div className="divide-y divide-white/5 max-h-96 overflow-y-auto">
+                {(ledger?.recentLedgerEntries ?? []).map((e) => (
+                  <div key={e.id} className="px-4 py-3 flex items-center justify-between gap-3 text-sm">
+                    <div>
+                      <p className="font-mono text-xs text-slate-500 truncate max-w-[14rem]">
+                        {e.transactionId}
+                      </p>
+                      <p className="mt-0.5">
+                        <span
+                          className={
+                            e.entryType === 'DEBIT'
+                              ? 'text-rose-300 font-medium'
+                              : 'text-emerald-300 font-medium'
+                          }
+                        >
+                          {e.entryType}
+                        </span>{' '}
+                        · {e.accountId}
+                      </p>
+                    </div>
+                    <div className="text-right">
+                      <p className="tabular-nums font-semibold">{fmtMinor(e.amountMinor)}</p>
+                      <p className="text-xs text-slate-500">{fmtTime(e.createdAt)}</p>
+                    </div>
+                  </div>
+                ))}
+                {!ledger?.recentLedgerEntries?.length && (
+                  <p className="px-4 py-8 text-center text-slate-500">No entries yet</p>
+                )}
+              </div>
+            </section>
+          </div>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      const source = document.getElementById('dashboard-source').textContent;
+      const compiled = Babel.transform(source, {
+        presets: [['react', { runtime: 'classic' }]],
+        sourceType: 'script',
+      }).code;
+      const tag = document.createElement('script');
+      tag.text = compiled;
+      document.body.appendChild(tag);
+    });
+  </script>
+</body>
+</html>

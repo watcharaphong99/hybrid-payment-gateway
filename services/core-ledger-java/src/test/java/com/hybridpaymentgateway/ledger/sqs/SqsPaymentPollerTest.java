@@ -66,7 +66,7 @@ class SqsPaymentPollerTest {
         when(ledger.processPayment(any())).thenAnswer(call -> completed(call.getArgument(0)));
         HybridProperties properties = new HybridProperties(
                 null,
-                new HybridProperties.Sqs("queue", 10, 10, 30),
+                new HybridProperties.Sqs("queue", "dlq", 10, 10, 30),
                 null,
                 null,
                 new HybridProperties.Poller(MAX_CONCURRENCY, SHUTDOWN_AWAIT_SECONDS),

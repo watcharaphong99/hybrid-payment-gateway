@@ -41,6 +41,17 @@ data "aws_iam_policy_document" "core_ledger_java" {
   }
 
   statement {
+    sid    = "ObservePaymentDlq"
+    effect = "Allow"
+    actions = [
+      "sqs:GetQueueAttributes",
+    ]
+    resources = [
+      aws_sqs_queue.payment_dlq.arn,
+    ]
+  }
+
+  statement {
     sid    = "WriteAuditLogs"
     effect = "Allow"
     actions = [
@@ -49,6 +60,22 @@ data "aws_iam_policy_document" "core_ledger_java" {
     resources = [
       "${aws_s3_bucket.payment_audit_logs.arn}/*",
     ]
+  }
+
+  statement {
+    sid    = "ListAuditLogs"
+    effect = "Allow"
+    actions = [
+      "s3:ListBucket",
+    ]
+    resources = [
+      aws_s3_bucket.payment_audit_logs.arn,
+    ]
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["audits/*"]
+    }
   }
 }
 
