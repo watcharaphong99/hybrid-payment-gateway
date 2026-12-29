@@ -35,7 +35,7 @@
     const { useState, useEffect, useRef } = React;
 
     const DEFAULT_LEDGER = 'http://localhost:8081';
-    const DEFAULT_EDGE = 'http://localhost:8080';
+    const DEFAULT_EDGE = 'http://localhost:18080';
     const EXPECTED_MINOR = 50_000_000;
     const HISTORY_LEN = 60;
 
@@ -196,7 +196,7 @@
 
       const tx = ledger?.transactions;
       const queues = ledger?.queues;
-      const conservationOk = ledger?.conservationOk ?? false;
+      const conservation = !ledger ? 'waiting' : ledger.conservationOk ? 'balanced' : 'leak';
 
       return (
         <div className="mx-auto max-w-7xl px-4 py-6 space-y-6">
@@ -233,22 +233,23 @@
 
           <div
             className={`rounded-2xl border px-4 py-3 text-center font-semibold tracking-wide ${
-              conservationOk
-                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
-                : 'border-rose-500/50 bg-rose-500/15 text-rose-100'
+              {
+                waiting: 'border-white/10 bg-panel/60 text-slate-300',
+                balanced: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200',
+                leak: 'border-rose-500/50 bg-rose-500/15 text-rose-100',
+              }[conservation]
             }`}
           >
             Conservation of money:{' '}
             {ledger
               ? `${fmtMinor(ledger.totalBalanceMinor)} / ${fmtMinor(EXPECTED_MINOR)} THB`
-              : 'waiting for ledger…'}{' '}
-            — {conservationOk ? 'BALANCED' : 'LEAK DETECTED'}
+              : 'waiting for ledger…'}
+            {ledger && (conservation === 'balanced' ? ' — BALANCED' : ' — LEAK DETECTED')}
           </div>
 
           <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
             <Kpi label="Completed" value={tx ? tx.completed : '—'} tone="ok" />
             <Kpi label="Failed" value={tx ? tx.failed : '—'} tone={tx?.failed > 0 ? 'danger' : 'default'} />
-            <Kpi label="Processing" value={tx ? tx.processing : '—'} hint="in-flight DB rows" />
             <Kpi
               label="Ledger TPS"
               value={ledger ? ledger.ledgerTps.toFixed(1) : '—'}
@@ -263,16 +264,20 @@
                   : 'payment-requests'
               }
             />
-            <Kpi label="S3 audit receipts" value={ledger ? ledger.auditReceipts : '—'} />
+            <Kpi
+              label="S3 audit receipts"
+              value={ledger?.auditReceipts ?? '…'}
+              hint="COMPLETED settlements (1:1 with audits)"
+            />
             <Kpi
               label="Edge TPS"
               value={edge ? edge.edge_tps.toFixed(1) : '—'}
-              hint={edge ? `${edge.accepted} accepted total` : 'enqueue rate'}
+              hint={edge ? `${edge.accepted} accepted total · 5s window` : 'enqueue rate'}
             />
             <Kpi
               label="Edge enqueue ms"
               value={edge ? edge.avg_enqueue_latency_ms.toFixed(1) : '—'}
-              hint="rolling 1s window"
+              hint="rolling 5s window"
             />
           </section>
 

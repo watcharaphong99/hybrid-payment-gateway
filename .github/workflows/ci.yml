@@ -35,3 +35,37 @@ jobs:
           cache: maven
       - name: Run Java tests
         run: make test-java
+
+  e2e:
+    name: End to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/edge-gateway-go/go.mod
+          cache-dependency-path: services/edge-gateway-go/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+      - name: Start the stack
+        run: |
+          nohup ./run-demo.sh >/tmp/demo.log 2>&1 &
+          for _ in $(seq 300); do
+            if grep -q 'local demo ready' /tmp/demo.log; then exit 0; fi
+            if grep -q '^ERROR' /tmp/demo.log; then exit 1; fi
+            sleep 1
+          done
+          exit 1
+      - name: Run end-to-end tests
+        run: make e2e
+      - name: Show logs
+        if: failure()
+        run: tail -n 200 /tmp/demo.log /tmp/hybrid-gateway-edge.log /tmp/hybrid-gateway-ledger.log

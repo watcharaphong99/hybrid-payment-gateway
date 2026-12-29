@@ -99,10 +99,10 @@ class PaymentSideEffectsServiceTest {
         when(redisValues.get("idem:key-1")).thenReturn(
                 "{\"status\":\"ENQUEUED\",\"transaction_id\":\"" + PAYMENT.transactionId() + "\"}");
 
-        cache.writeRejected("key-1", other);
+        cache.writeRejected("key-1", other, "bad amount");
         verify(redisValues, never()).set(anyString(), anyString(), any(Duration.class));
 
-        cache.writeRejected("key-1", PAYMENT.transactionId());
+        cache.writeRejected("key-1", PAYMENT.transactionId(), "bad amount");
         verify(redisValues).set(eq("idem:key-1"), contains("\"status\":\"FAILED\""), any(Duration.class));
     }
 

@@ -6,10 +6,14 @@ import { Counter, Rate } from 'k6/metrics';
  * Mixed payment load against the edge gateway.
  *
  * Env:
- *   TARGET_URL — default http://localhost:18080/v1/payments
+ *   TARGET_URL   — default http://localhost:18080/v1/payments
+ *   RUN_ID       — prefix for every idempotency key (default: start time)
+ *   LOG_ACCEPTED — "1" prints "ACCEPTED <transaction_id>" for each 202, for chaos-test.sh to reconcile
  */
 
 const TARGET_URL = __ENV.TARGET_URL || 'http://localhost:18080/v1/payments';
+const LOG_ACCEPTED = __ENV.LOG_ACCEPTED === '1';
+const DUPLICATE_POOL_SIZE = 256;
 const ACCOUNTS = ['acc_001', 'acc_002', 'acc_003', 'acc_004', 'acc_005'];
 
 const http5xxRate = new Rate('http_5xx_rate');
@@ -57,11 +61,20 @@ function randomAmount() {
   return 100 + Math.floor(Math.random() * (5000 - 100 + 1));
 }
 
-/** Shared duplicate pool so many VUs collide on the same keys (retries). */
-function sharedDuplicateKey() {
-  const poolSize = 256;
-  const slot = Math.floor(Math.random() * poolSize);
-  return `load-dup-${slot}`;
+/** Shared pool so many VUs retry the same keys. A real retry repeats its payload, so the slot decides both. */
+function sharedDuplicate(runId) {
+  const slot = Math.floor(Math.random() * DUPLICATE_POOL_SIZE);
+  const fromIndex = slot % ACCOUNTS.length;
+  const toIndex = (fromIndex + 1 + (slot % (ACCOUNTS.length - 1))) % ACCOUNTS.length;
+  return {
+    idemKey: `${runId}-dup-${slot}`,
+    body: {
+      from_account_id: ACCOUNTS[fromIndex],
+      to_account_id: ACCOUNTS[toIndex],
+      amount_minor: 100 + slot,
+      currency: 'THB',
+    },
+  };
 }
 
 function recordStatus(code) {
@@ -82,17 +95,25 @@ function postPayment(idemKey, body, scenario) {
   recordStatus(res.status);
   const is5xx = res.status >= 500;
   http5xxRate.add(is5xx);
+  if (LOG_ACCEPTED && res.status === 202) {
+    console.log(`ACCEPTED ${res.json('transaction_id')}`);
+  }
 
   return res;
 }
 
-export default function paymentLoad() {
+/** Runs once, so every VU shares the same run id. */
+export function setup() {
+  return { runId: __ENV.RUN_ID || `load-${Date.now()}` };
+}
+
+export default function paymentLoad({ runId }) {
   const roll = Math.random();
 
   if (roll < 0.8) {
     const from = ACCOUNTS[Math.floor(Math.random() * ACCOUNTS.length)];
     const to = pickOtherAccount(from);
-    const idemKey = `load-valid-${__VU}-${__ITER}-${Date.now()}`;
+    const idemKey = `${runId}-valid-${__VU}-${__ITER}`;
     const res = postPayment(
       idemKey,
       {
@@ -110,30 +131,20 @@ export default function paymentLoad() {
     });
   } else if (roll < 0.9) {
     duplicateAttempts.add(1);
-    const idemKey = sharedDuplicateKey();
-    const from = ACCOUNTS[Math.floor(Math.random() * ACCOUNTS.length)];
-    const to = pickOtherAccount(from);
-    const res = postPayment(
-      idemKey,
-      {
-        from_account_id: from,
-        to_account_id: to,
-        amount_minor: randomAmount(),
-        currency: 'THB',
-      },
-      'duplicate',
-    );
+    const { idemKey, body } = sharedDuplicate(runId);
+    const res = postPayment(idemKey, body, 'duplicate');
 
-    const ok = res.status === 202 || res.status === 409;
+    // 200 once settled, 202 while queued, 409 while the first attempt is still being enqueued.
+    const ok = res.status === 200 || res.status === 202 || res.status === 409;
     duplicateStatusOk.add(ok);
 
     check(res, {
-      'duplicate 202 or 409': (r) => r.status === 202 || r.status === 409,
+      'duplicate 200, 202 or 409': () => ok,
       'duplicate never 5xx': (r) => r.status < 500,
     });
   } else {
     const invalidInsufficient = Math.random() < 0.5;
-    const idemKey = `load-invalid-${__VU}-${__ITER}-${Date.now()}`;
+    const idemKey = `${runId}-invalid-${__VU}-${__ITER}`;
     const body = invalidInsufficient
       ? {
           from_account_id: 'acc_001',

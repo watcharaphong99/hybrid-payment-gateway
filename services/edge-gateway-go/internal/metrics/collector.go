@@ -5,6 +5,9 @@ import (
 	"time"
 )
 
+// ThroughputWindow is how long edge TPS and enqueue latency stay visible after the last accepted payment.
+const ThroughputWindow = 5 * time.Second
+
 // LatencyBreakdown holds rolling averages for hot-path phases (milliseconds).
 type LatencyBreakdown struct {
 	Samples          int64   `json:"samples"`
@@ -27,7 +30,7 @@ type Snapshot struct {
 	ServerErrors        int64            `json:"server_errors"`
 }
 
-// Collector tracks edge-gateway request outcomes with a one-second throughput window.
+// Collector tracks edge-gateway request outcomes with a short rolling throughput window.
 type Collector struct {
 	mu sync.Mutex
 
@@ -109,7 +112,7 @@ func (s phaseStats) avgMs() float64 {
 
 func (c *Collector) addToWindow(latency time.Duration) {
 	now := time.Now()
-	if now.Sub(c.windowStart) >= time.Second {
+	if now.Sub(c.windowStart) >= ThroughputWindow {
 		c.windowStart = now
 		c.windowAccepted = 0
 		c.windowLatencyNano = 0
@@ -123,13 +126,11 @@ func (c *Collector) Snapshot() Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	edgeTPS := float64(c.windowAccepted)
-	if elapsed := time.Since(c.windowStart).Seconds(); elapsed > 0 && elapsed < 1 {
-		edgeTPS = float64(c.windowAccepted) / elapsed
-	}
-
-	var avgMs float64
-	if c.windowAccepted > 0 {
+	var edgeTPS, avgMs float64
+	elapsed := time.Since(c.windowStart)
+	if c.windowAccepted > 0 && elapsed > 0 && elapsed < ThroughputWindow {
+		secs := elapsed.Seconds()
+		edgeTPS = float64(c.windowAccepted) / secs
 		avgMs = float64(c.windowLatencyNano) / float64(c.windowAccepted) / float64(time.Millisecond)
 	}
 

@@ -7,6 +7,7 @@ cd "$ROOT"
 
 EDGE_PORT="${EDGE_PORT:-18080}"
 LEDGER_PORT="${LEDGER_PORT:-8081}"
+POSTGRES_HOST_PORT="${POSTGRES_HOST_PORT:-15432}"
 DASHBOARD_PORT="${DASHBOARD_PORT:-3000}"
 AWS_REGION="${AWS_REGION:-ap-southeast-1}"
 AWS_ENDPOINT="${AWS_ENDPOINT:-http://localhost:4566}"
@@ -14,6 +15,7 @@ SQS_QUEUE_URL="${SQS_QUEUE_URL:-http://sqs.ap-southeast-1.localhost.localstack.c
 EDGE_LOG="/tmp/hybrid-gateway-edge.log"
 LEDGER_LOG="/tmp/hybrid-gateway-ledger.log"
 
+RUN_DIR="$(mktemp -d /tmp/hybrid-gateway-run.XXXXXX)"
 GO_PID=""
 JAVA_PID=""
 
@@ -66,30 +68,20 @@ check_prerequisites() {
   docker compose version | head -1
 }
 
-pick_postgres_host_port() {
-  if [[ -n "${POSTGRES_HOST_PORT:-}" ]]; then
-    echo "$POSTGRES_HOST_PORT"
-    return
-  fi
-  if docker inspect hpg-postgres >/dev/null 2>&1; then
-    docker port hpg-postgres 5432/tcp 2>/dev/null | head -1 | awk -F: '{print $NF}'
-    return
-  fi
-  if lsof -nP -iTCP:5432 -sTCP:LISTEN >/dev/null 2>&1; then
-    echo 15432
-  else
-    echo 5432
+require_free_port() {
+  local port=$1 name=$2 holder
+  holder="$(lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null | awk 'NR==2 {print $1 " (pid " $2 ")"}' || true)"
+  if [[ -n "$holder" ]]; then
+    fail "Port ${port} (${name}) is already used by ${holder}. Stop it, or pick another port with ${name}."
   fi
 }
 
-free_port_listener() {
-  local port=$1
-  local pids
-  pids="$(lsof -ti "tcp:${port}" -sTCP:LISTEN 2>/dev/null || true)"
-  if [[ -n "$pids" ]]; then
-    log "Releasing port ${port} (pid ${pids})"
-    kill $pids 2>/dev/null || true
-    sleep 1
+require_ports() {
+  require_free_port "$EDGE_PORT" EDGE_PORT
+  require_free_port "$LEDGER_PORT" LEDGER_PORT
+  # Our own container may already hold the Postgres port.
+  if [[ "$(docker inspect -f '{{.State.Running}}' hpg-postgres 2>/dev/null || true)" != "true" ]]; then
+    require_free_port "$POSTGRES_HOST_PORT" POSTGRES_HOST_PORT
   fi
 }
 
@@ -108,32 +100,42 @@ wait_http_ok() {
   return 1
 }
 
+# Only the two processes started below are ever signalled.
 stop_demo_apps() {
-  log "Stopping edge + ledger"
-  if [[ -n "$GO_PID" ]] && kill -0 "$GO_PID" 2>/dev/null; then
-    kill -TERM "$GO_PID" 2>/dev/null || true
+  local pids=() pid deadline
+  for pid in "$GO_PID" "$JAVA_PID"; do
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      pids+=("$pid")
+    fi
+  done
+  if [[ ${#pids[@]} -gt 0 ]]; then
+    log "Stopping edge + ledger (the ledger drains in-flight payments first)"
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    deadline=$(( $(date +%s) + 35 ))
+    for pid in "${pids[@]}"; do
+      while kill -0 "$pid" 2>/dev/null; do
+        if [[ $(date +%s) -ge $deadline ]]; then
+          kill -KILL "$pid" 2>/dev/null || true
+          break
+        fi
+        sleep 0.2
+      done
+    done
   fi
-  if [[ -n "$JAVA_PID" ]] && kill -0 "$JAVA_PID" 2>/dev/null; then
-    kill -TERM "$JAVA_PID" 2>/dev/null || true
-  fi
-  sleep 2
-  pkill -f "${ROOT}/services/edge-gateway-go.*cmd/server" 2>/dev/null || true
-  pkill -f "${ROOT}/services/core-ledger-java.*spring-boot:run" 2>/dev/null || true
-  pkill -f 'CoreLedgerApplication' 2>/dev/null || true
+  rm -rf "$RUN_DIR"
 }
 
 on_signal() {
   echo
-  stop_demo_apps
-  log "Demo stopped (Docker containers left running — use 'make down' to tear down infra)"
+  log "Demo stopping (Docker containers stay up; use 'make down' to tear down infra)"
   exit 0
 }
 
+trap stop_demo_apps EXIT
 trap on_signal INT TERM
 
 check_prerequisites
-
-POSTGRES_HOST_PORT="$(pick_postgres_host_port)"
+require_ports
 export POSTGRES_HOST_PORT
 
 log "Bringing up Docker (Postgres host port ${POSTGRES_HOST_PORT})"
@@ -146,48 +148,39 @@ make tf-apply
 log "Verifying infrastructure"
 make verify
 
-free_port_listener "$EDGE_PORT"
-free_port_listener "$LEDGER_PORT"
-: >"$EDGE_LOG"
-: >"$LEDGER_LOG"
-
 MAVEN="mvn"
 if [[ -x "${ROOT}/services/core-ledger-java/mvnw" ]]; then
   MAVEN="./mvnw"
 fi
 
+# Run built artifacts, not `go run` / `spring-boot:run`: those fork a child that outlives the pid we would signal.
+log "Building edge + ledger"
+(cd "${ROOT}/services/edge-gateway-go" && go build -o "${RUN_DIR}/edge-gateway" ./cmd/server)
+(cd "${ROOT}/services/core-ledger-java" && $MAVEN -q -DskipTests package)
+cp "${ROOT}"/services/core-ledger-java/target/core-ledger-java-*.jar "${RUN_DIR}/core-ledger.jar"
+
 log "Starting core-ledger-java (port ${LEDGER_PORT}) → ${LEDGER_LOG}"
-(
-  cd "${ROOT}/services/core-ledger-java"
-  POSTGRES_HOST_PORT="$POSTGRES_HOST_PORT" \
-  SERVER_PORT="$LEDGER_PORT" \
-  AWS_ENDPOINT="$AWS_ENDPOINT" \
-  AWS_REGION="$AWS_REGION" \
-  SQS_QUEUE_URL="$SQS_QUEUE_URL" \
-  exec $MAVEN -q spring-boot:run
-) >>"$LEDGER_LOG" 2>&1 &
+SERVER_PORT="$LEDGER_PORT" \
+AWS_ENDPOINT="$AWS_ENDPOINT" \
+AWS_REGION="$AWS_REGION" \
+SQS_QUEUE_URL="$SQS_QUEUE_URL" \
+  java -jar "${RUN_DIR}/core-ledger.jar" >"$LEDGER_LOG" 2>&1 &
 JAVA_PID=$!
 
 log "Starting edge-gateway-go (port ${EDGE_PORT}) → ${EDGE_LOG}"
-(
-  cd "${ROOT}/services/edge-gateway-go"
-  PORT="$EDGE_PORT" \
-  REDIS_ADDR=localhost:6379 \
-  AWS_ENDPOINT="$AWS_ENDPOINT" \
-  AWS_REGION="$AWS_REGION" \
-  SQS_QUEUE_URL="$SQS_QUEUE_URL" \
-  exec go run ./cmd/server
-) >>"$EDGE_LOG" 2>&1 &
+PORT="$EDGE_PORT" \
+REDIS_ADDR=localhost:6379 \
+AWS_ENDPOINT="$AWS_ENDPOINT" \
+AWS_REGION="$AWS_REGION" \
+SQS_QUEUE_URL="$SQS_QUEUE_URL" \
+  "${RUN_DIR}/edge-gateway" >"$EDGE_LOG" 2>&1 &
 GO_PID=$!
 
-if ! wait_http_ok "http://localhost:${EDGE_PORT}/healthz" "Edge gateway"; then
-  stop_demo_apps
-  fail "edge gateway health check failed — see ${EDGE_LOG}"
-fi
-if ! wait_http_ok "http://localhost:${LEDGER_PORT}/actuator/health" "Core ledger"; then
-  stop_demo_apps
-  fail "core ledger health check failed — see ${LEDGER_LOG}"
-fi
+wait_http_ok "http://localhost:${EDGE_PORT}/healthz" "Edge gateway" \
+  || fail "edge gateway health check failed — see ${EDGE_LOG}"
+wait_http_ok "http://localhost:${LEDGER_PORT}/actuator/health" "Core ledger" \
+  || fail "core ledger health check failed — see ${LEDGER_LOG}"
+make verify-ledger
 
 EDGE_URL="http://localhost:${EDGE_PORT}"
 LEDGER_URL="http://localhost:${LEDGER_PORT}"
@@ -204,7 +197,6 @@ cat <<EOF
   Live dashboard (run in another terminal):
     make dashboard
     → ${DASHBOARD_URL}
-    (In the UI set ledger metrics to ${LEDGER_URL} and edge to ${EDGE_URL})
 
   Edge gateway (Go):
     ${EDGE_URL}/healthz

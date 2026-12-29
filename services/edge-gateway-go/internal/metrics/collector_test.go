@@ -36,3 +36,17 @@ func TestCollectorTracksAcceptedThroughput(t *testing.T) {
 		t.Fatalf("avg sqs=%v want > 0", snap.LatencyBreakdown.AvgSqsSendMs)
 	}
 }
+
+func TestSnapshotReportsNoThroughputOnceTrafficStops(t *testing.T) {
+	c := NewCollector()
+	c.RecordPayment("accepted", 12*time.Millisecond, PaymentPhases{})
+	c.windowStart = time.Now().Add(-(ThroughputWindow + time.Second))
+
+	snap := c.Snapshot()
+	if snap.EdgeTPS != 0 || snap.AvgEnqueueLatencyMs != 0 {
+		t.Fatalf("edge_tps=%v avg_latency=%v, want 0 for an expired window", snap.EdgeTPS, snap.AvgEnqueueLatencyMs)
+	}
+	if snap.Accepted != 1 {
+		t.Fatalf("accepted=%d want 1", snap.Accepted)
+	}
+}

@@ -1,6 +1,8 @@
 COMPOSE_FILE := infra/docker-compose.yml
 COMPOSE_PROJECT := hybrid-payment-gateway
-POSTGRES_HOST_PORT ?= 5432
+POSTGRES_HOST_PORT ?= 15432
+EDGE_PORT ?= 18080
+LEDGER_PORT ?= 8081
 COMPOSE = POSTGRES_HOST_PORT=$(POSTGRES_HOST_PORT) docker compose -f $(COMPOSE_FILE) -p $(COMPOSE_PROJECT)
 
 POSTGRES_CONTAINER := hpg-postgres
@@ -17,11 +19,11 @@ SQS_QUEUE_URL ?= http://sqs.ap-southeast-1.localhost.localstack.cloud:4566/00000
 DASHBOARD_DIR := dashboard
 DASHBOARD_PORT ?= 3000
 LOADTEST_DIR := loadtest
-TARGET_URL ?= http://localhost:18080/v1/payments
+TARGET_URL ?= http://localhost:$(EDGE_PORT)/v1/payments
 # k6 in Docker on macOS cannot use localhost; host.docker.internal reaches the host gateway.
-K6_DOCKER_TARGET_URL ?= http://host.docker.internal:18080/v1/payments
+K6_DOCKER_TARGET_URL ?= http://host.docker.internal:$(EDGE_PORT)/v1/payments
 
-.PHONY: up tf-init tf-apply verify down test-go run-go test-java run-java dashboard run-dashboard loadtest chaos-test
+.PHONY: up tf-init tf-apply verify verify-ledger redrive-dlq down test-go run-go test-java run-java dashboard run-dashboard loadtest chaos-test e2e
 
 up:
 	$(COMPOSE) up -d
@@ -47,9 +49,8 @@ tf-apply:
 	terraform -chdir=$(TERRAFORM_DIR) apply -auto-approve
 
 verify:
-	@echo "== Postgres seeded accounts =="
-	@docker exec $(POSTGRES_CONTAINER) psql -U hpg -d hpg_ledger -c \
-	  "SELECT id, owner_name, balance_minor, currency FROM accounts ORDER BY id;"
+	@echo "== Postgres =="
+	@docker exec $(POSTGRES_CONTAINER) pg_isready -U hpg -d hpg_ledger
 	@echo ""
 	@echo "== Redis =="
 	@docker exec $(REDIS_CONTAINER) redis-cli ping
@@ -60,6 +61,18 @@ verify:
 	@echo "== LocalStack S3 buckets =="
 	@docker exec $(LOCALSTACK_CONTAINER) awslocal s3 ls --region $(AWS_REGION)
 
+# The ledger creates and seeds its tables with Flyway, so this only works once it has started.
+verify-ledger:
+	@echo "== Ledger accounts =="
+	@docker exec $(POSTGRES_CONTAINER) psql -U hpg -d hpg_ledger -c \
+	  "SELECT id, owner_name, balance_minor, currency FROM accounts ORDER BY id;"
+
+# Safe to repeat: the ledger is idempotent, so payments that already settled are not applied twice.
+redrive-dlq:
+	docker exec $(LOCALSTACK_CONTAINER) awslocal sqs start-message-move-task --region $(AWS_REGION) \
+	  --source-arn arn:aws:sqs:$(AWS_REGION):000000000000:payment-dlq \
+	  --destination-arn arn:aws:sqs:$(AWS_REGION):000000000000:payment-requests
+
 down:
 	$(COMPOSE) down -v
 
@@ -68,6 +81,7 @@ test-go:
 
 run-go:
 	cd $(GO_SERVICE_DIR) && \
+	  PORT=$(EDGE_PORT) \
 	  REDIS_ADDR=localhost:6379 \
 	  AWS_ENDPOINT=http://localhost:4566 \
 	  AWS_REGION=$(AWS_REGION) \
@@ -79,14 +93,15 @@ test-java:
 
 run-java:
 	cd $(JAVA_SERVICE_DIR) && \
-	  POSTGRES_HOST_PORT=15432 \
+	  POSTGRES_HOST_PORT=$(POSTGRES_HOST_PORT) \
+	  SERVER_PORT=$(LEDGER_PORT) \
 	  AWS_ENDPOINT=http://localhost:4566 \
 	  AWS_REGION=$(AWS_REGION) \
 	  SQS_QUEUE_URL=$(SQS_QUEUE_URL) \
 	  $(MAVEN) spring-boot:run
 
 dashboard run-dashboard:
-	@echo "Dashboard at http://localhost:$(DASHBOARD_PORT) (set ledger URL to :8081, edge to :8080 or :18080)"
+	@echo "Dashboard at http://localhost:$(DASHBOARD_PORT) (ledger :$(LEDGER_PORT), edge :$(EDGE_PORT))"
 	cd $(DASHBOARD_DIR) && python3 -m http.server $(DASHBOARD_PORT)
 
 loadtest:
@@ -100,5 +115,9 @@ loadtest:
 	fi
 
 chaos-test:
-	chmod +x $(LOADTEST_DIR)/chaos-test.sh
-	TARGET_URL="$(TARGET_URL)" POSTGRES_HOST_PORT=15432 $(LOADTEST_DIR)/chaos-test.sh
+	TARGET_URL="$(TARGET_URL)" POSTGRES_HOST_PORT=$(POSTGRES_HOST_PORT) SERVER_PORT=$(LEDGER_PORT) \
+	  bash $(LOADTEST_DIR)/chaos-test.sh
+
+# Needs the stack from ./run-demo.sh.
+e2e:
+	EDGE_URL=http://localhost:$(EDGE_PORT) LEDGER_URL=http://localhost:$(LEDGER_PORT) bash e2e/e2e-test.sh

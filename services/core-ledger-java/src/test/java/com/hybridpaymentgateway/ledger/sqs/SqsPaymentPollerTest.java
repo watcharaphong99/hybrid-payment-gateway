@@ -2,7 +2,9 @@ package com.hybridpaymentgateway.ledger.sqs;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -16,6 +18,7 @@ import com.hybridpaymentgateway.ledger.config.HybridProperties;
 import com.hybridpaymentgateway.ledger.domain.PaymentCommand;
 import com.hybridpaymentgateway.ledger.domain.ProcessOutcome;
 import com.hybridpaymentgateway.ledger.exception.TransientInfrastructureException;
+import com.hybridpaymentgateway.ledger.service.DatabaseProbe;
 import com.hybridpaymentgateway.ledger.service.IdempotencyCacheService;
 import com.hybridpaymentgateway.ledger.service.LedgerService;
 import com.hybridpaymentgateway.ledger.service.PaymentSideEffectsService;
@@ -52,6 +55,7 @@ class SqsPaymentPollerTest {
     private final LedgerService ledger = mock(LedgerService.class);
     private final PaymentSideEffectsService sideEffects = mock(PaymentSideEffectsService.class);
     private final IdempotencyCacheService cache = mock(IdempotencyCacheService.class);
+    private final DatabaseProbe database = mock(DatabaseProbe.class);
     private SqsPaymentPoller poller;
 
     @BeforeEach
@@ -64,6 +68,7 @@ class SqsPaymentPollerTest {
             return ReceiveMessageResponse.builder().messages(batch).build();
         });
         when(ledger.processPayment(any())).thenAnswer(call -> completed(call.getArgument(0)));
+        when(database.isReachable()).thenReturn(true);
         HybridProperties properties = new HybridProperties(
                 null,
                 new HybridProperties.Sqs("queue", "dlq", 10, 10, 30),
@@ -71,7 +76,7 @@ class SqsPaymentPollerTest {
                 null,
                 new HybridProperties.Poller(MAX_CONCURRENCY, SHUTDOWN_AWAIT_SECONDS),
                 null);
-        poller = new SqsPaymentPoller(sqs, properties, new ObjectMapper(), ledger, sideEffects, cache);
+        poller = new SqsPaymentPoller(sqs, properties, new ObjectMapper(), ledger, sideEffects, cache, database);
         poller.start();
     }
 
@@ -99,6 +104,50 @@ class SqsPaymentPollerTest {
     }
 
     @Test
+    void databaseOutagePausesReceivingUntilItRecovers() throws InterruptedException {
+        when(database.isReachable()).thenReturn(false);
+        when(ledger.processPayment(any())).thenThrow(new CannotCreateTransactionException("no connection"));
+        for (int index = 0; index < 50; index++) {
+            queue.add(payment(100));
+        }
+
+        verify(database, timeout(5_000).atLeast(2)).isReachable();
+        int receivedDuringOutage = 50 - queue.size();
+        assertThat(receivedDuringOutage).isLessThanOrEqualTo(2 * MAX_CONCURRENCY);
+        verify(ledger, times(receivedDuringOutage)).processPayment(any());
+
+        doAnswer(call -> completed(call.getArgument(0))).when(ledger).processPayment(any());
+        when(database.isReachable()).thenReturn(true);
+        verify(sqs, timeout(10_000).times(50 - receivedDuringOutage)).deleteMessage(any(DeleteMessageRequest.class));
+    }
+
+    @Test
+    void stopDoesNotWaitForTheDatabaseToRecover() {
+        when(database.isReachable()).thenReturn(false);
+        when(ledger.processPayment(any())).thenThrow(new CannotCreateTransactionException("no connection"));
+        for (int index = 0; index < 50; index++) {
+            queue.add(payment(100));
+        }
+        verify(database, timeout(5_000).atLeastOnce()).isReachable();
+
+        long startedAt = System.nanoTime();
+        poller.stop();
+
+        assertThat(Duration.ofNanos(System.nanoTime() - startedAt)).isLessThan(Duration.ofSeconds(1));
+    }
+
+    @Test
+    void failureWithAHealthyDatabaseDoesNotPauseReceiving() {
+        doThrow(new IllegalStateException("bug")).doAnswer(call -> completed(call.getArgument(0)))
+                .when(ledger).processPayment(any());
+        queue.add(payment(100));
+        verify(ledger, timeout(2_000)).processPayment(any());
+        queue.add(payment(100));
+
+        verify(sqs, timeout(1_500)).deleteMessage(any(DeleteMessageRequest.class));
+    }
+
+    @Test
     void failedAuditUploadKeepsTheMessage() {
         doThrow(new TransientInfrastructureException("s3 down", null)).when(sideEffects).apply(any());
         queue.add(payment(100));
@@ -114,7 +163,7 @@ class SqsPaymentPollerTest {
         queue.add(message("not json"));
 
         verify(sqs, timeout(2_000).times(3)).deleteMessage(any(DeleteMessageRequest.class));
-        verify(cache, times(1)).writeRejected(any(), any());
+        verify(cache, times(1)).writeRejected(any(), any(), eq("amount_minor must be greater than 0"));
         verify(ledger, never()).processPayment(any());
     }
 

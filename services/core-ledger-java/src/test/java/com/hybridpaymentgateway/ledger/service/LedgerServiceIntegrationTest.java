@@ -1,6 +1,7 @@
 package com.hybridpaymentgateway.ledger.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.hybridpaymentgateway.ledger.LedgerTestApplication;
 import com.hybridpaymentgateway.ledger.domain.PaymentCommand;
@@ -9,20 +10,18 @@ import com.hybridpaymentgateway.ledger.domain.ProcessStatus;
 import com.hybridpaymentgateway.ledger.domain.SettledStatus;
 import java.util.ArrayList;
 import java.util.List;
-import java.sql.DriverManager;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.jdbc.datasource.init.ScriptUtils;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -56,14 +55,6 @@ class LedgerServiceIntegrationTest {
 
     @Autowired
     private JdbcClient jdbc;
-
-    @BeforeAll
-    static void applySchema() throws Exception {
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
-            ScriptUtils.executeSqlScript(connection, new ClassPathResource("db/init.sql"));
-        }
-    }
 
     @BeforeEach
     void resetLedgerState() {
@@ -219,6 +210,61 @@ class LedgerServiceIntegrationTest {
         assertThat(balanceOf("acc_001")).isEqualTo(startingOne);
         assertThat(balanceOf("acc_002")).isEqualTo(startingTwo);
         assertThat(totalLedgerEntryCount()).isEqualTo(100);
+    }
+
+    @Test
+    void ledgerEntriesAreAppendOnly() {
+        completedPayment("idem-append-only");
+
+        assertThatThrownBy(() -> jdbc.sql("UPDATE ledger_entries SET amount_minor = 1").update())
+                .isInstanceOf(DataAccessException.class)
+                .hasMessageContaining("append-only");
+        assertThatThrownBy(() -> jdbc.sql("DELETE FROM ledger_entries").update())
+                .isInstanceOf(DataAccessException.class)
+                .hasMessageContaining("append-only");
+        assertThat(totalLedgerEntryCount()).isEqualTo(2);
+    }
+
+    @Test
+    void aPaymentCannotBeEnteredTwice() {
+        UUID transactionId = completedPayment("idem-entered-twice");
+
+        assertThatThrownBy(() -> jdbc.sql("""
+                        INSERT INTO ledger_entries (transaction_id, account_id, entry_type, amount_minor)
+                        VALUES (?, 'acc_001', 'DEBIT', 100)
+                        """)
+                .param(transactionId)
+                .update())
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void unknownStatusIsRejected() {
+        UUID transactionId = completedPayment("idem-status");
+
+        assertThatThrownBy(() -> jdbc.sql("UPDATE transactions SET status = 'DONE' WHERE id = ?")
+                .param(transactionId)
+                .update())
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    /** NOW() is fixed for the whole transaction, which used to make every measured latency zero. */
+    @Test
+    void settlementTimeIsLaterThanCreationTime() {
+        UUID transactionId = completedPayment("idem-latency");
+
+        assertThat(jdbc.sql("SELECT updated_at > created_at FROM transactions WHERE id = ?")
+                .param(transactionId)
+                .query(Boolean.class)
+                .single()).isTrue();
+    }
+
+    private UUID completedPayment(String idempotencyKey) {
+        UUID transactionId = UUID.randomUUID();
+        ProcessOutcome outcome = ledgerService.processPayment(new PaymentCommand(
+                transactionId, idempotencyKey, "acc_001", "acc_002", 100L, "THB"));
+        assertThat(outcome.status()).isEqualTo(ProcessStatus.COMPLETED);
+        return transactionId;
     }
 
     private long balanceOf(String accountId) {

@@ -1,0 +1,14 @@
+{
+  "status": "ENQUEUED",
+  "transaction_id": "7b0f3f0e-5a55-4f0e-9d0b-0d6f1f1c9a01",
+  "payment": {
+    "from_account_id": "acc_001",
+    "to_account_id": "acc_002",
+    "amount_minor": 1000,
+    "currency": "THB"
+  },
+  "response": {
+    "transaction_id": "7b0f3f0e-5a55-4f0e-9d0b-0d6f1f1c9a01",
+    "status": "PROCESSING"
+  }
+}

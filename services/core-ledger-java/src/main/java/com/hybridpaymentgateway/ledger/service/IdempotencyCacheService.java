@@ -1,10 +1,13 @@
 package com.hybridpaymentgateway.ledger.service;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import com.fasterxml.jackson.databind.annotation.JsonNaming;
 import com.hybridpaymentgateway.ledger.config.HybridProperties;
+import com.hybridpaymentgateway.ledger.domain.PaymentCommand;
 import com.hybridpaymentgateway.ledger.domain.ProcessOutcome;
 import com.hybridpaymentgateway.ledger.domain.SettledStatus;
 import java.time.Duration;
@@ -38,7 +41,16 @@ public class IdempotencyCacheService {
 
     public void writeFinalState(ProcessOutcome outcome) {
         try {
-            write(outcome.idempotencyKey(), outcome.transactionId(), outcome.settledStatus());
+            PaymentCommand payment = outcome.payment();
+            write(outcome.idempotencyKey(), new IdempotencyRecord(
+                    outcome.settledStatus().name(),
+                    outcome.transactionId().toString(),
+                    new PaymentTerms(
+                            payment.fromAccountId(), payment.toAccountId(), payment.amountMinor(), payment.currency()),
+                    new PaymentResponseView(
+                            outcome.transactionId().toString(),
+                            outcome.settledStatus().name(),
+                            outcome.failureReason())));
         } catch (JsonProcessingException | RuntimeException ex) {
             log.warn("redis idempotency update failed; continuing key={}", outcome.idempotencyKey(), ex);
         }
@@ -48,26 +60,27 @@ public class IdempotencyCacheService {
      * Marks an unprocessable message as FAILED, but only while the key still belongs to that same transaction. The key
      * may since have been settled by another transaction, and that result must not be overwritten.
      */
-    public void writeRejected(String idempotencyKey, UUID transactionId) {
+    public void writeRejected(String idempotencyKey, UUID transactionId, String reason) {
         try {
             String current = redis.opsForValue().get(redisKey(idempotencyKey));
             if (current == null) {
                 return;
             }
-            String owner = objectMapper.readTree(current).path("transaction_id").asText();
-            if (transactionId.toString().equals(owner)) {
-                write(idempotencyKey, transactionId, SettledStatus.FAILED);
+            IdempotencyRecord claimed = objectMapper.readValue(current, IdempotencyRecord.class);
+            if (transactionId.toString().equals(claimed.transactionId())) {
+                String status = SettledStatus.FAILED.name();
+                write(idempotencyKey, new IdempotencyRecord(
+                        status,
+                        claimed.transactionId(),
+                        claimed.payment(),
+                        new PaymentResponseView(claimed.transactionId(), status, reason)));
             }
         } catch (JsonProcessingException | RuntimeException ex) {
             log.warn("redis rejection update failed; continuing key={}", idempotencyKey, ex);
         }
     }
 
-    private void write(String idempotencyKey, UUID transactionId, SettledStatus status) throws JsonProcessingException {
-        IdempotencyRecord record = new IdempotencyRecord(
-                status.name(),
-                transactionId.toString(),
-                new PaymentResponseView(transactionId.toString(), status.name()));
+    private void write(String idempotencyKey, IdempotencyRecord record) throws JsonProcessingException {
         redis.opsForValue().set(redisKey(idempotencyKey), objectMapper.writeValueAsString(record), ttl);
     }
 
@@ -75,11 +88,21 @@ public class IdempotencyCacheService {
         return "idem:" + idempotencyKey;
     }
 
+    /** Shared with the edge (internal/model/payment.go); both sides are tested against contracts/. */
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
-    private record IdempotencyRecord(String status, String transactionId, PaymentResponseView response) {
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record IdempotencyRecord(
+            String status, String transactionId, PaymentTerms payment, PaymentResponseView response) {
+    }
+
+    /** What the key was first used for. The edge refuses to reuse the key for anything else. */
+    @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
+    private record PaymentTerms(String fromAccountId, String toAccountId, long amountMinor, String currency) {
     }
 
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
-    private record PaymentResponseView(String transactionId, String status) {
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private record PaymentResponseView(String transactionId, String status, String failureReason) {
     }
 }

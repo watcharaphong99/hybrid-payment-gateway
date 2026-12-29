@@ -20,7 +20,7 @@ type Config struct {
 // Load reads configuration from the environment with documented defaults.
 func Load() (Config, error) {
 	cfg := Config{
-		Port:        getenv("PORT", "8080"),
+		Port:        getenv("PORT", "18080"),
 		RedisAddr:   getenv("REDIS_ADDR", "localhost:6379"),
 		AWSEndpoint: getenv("AWS_ENDPOINT", "http://localhost:4566"),
 		AWSRegion:   getenv("AWS_REGION", "ap-southeast-1"),

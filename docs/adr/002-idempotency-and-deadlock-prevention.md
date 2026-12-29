@@ -27,14 +27,14 @@ SET idem:{key} PROCESSING NX EX 300
 A `GET` followed by a `SET` would let two concurrent requests both see "not found" and both proceed. `NX` makes the check and the claim a single step.
 
 - **Claim succeeds:** enqueue the payment and return `202 Accepted`.
-- **Claim fails:** return `202 Accepted` with the same key, and enqueue nothing.
+- **Claim fails:** enqueue nothing and answer from the stored record: `409` while the first request is still being enqueued, `202` once it is queued, `200` with the final outcome (`COMPLETED` or `FAILED`) once it has settled, or `422` if the key belongs to a different payment.
 - **Enqueue fails:** delete the key and return `503`, so the client can retry without waiting out the TTL.
 
 An SQS timeout is ambiguous, because the message may have been accepted. Deleting the key can therefore let a duplicate through. That is acceptable, because Layer 2 catches it.
 
 **Layer 2: PostgreSQL at the core.** `UNIQUE (idempotency_key)` on `transactions` is the source of truth. The ledger uses `INSERT ... ON CONFLICT DO NOTHING`. If no row is inserted, the payment has already been handled, so the consumer rolls back and deletes the message.
 
-Redis is an optimisation that keeps duplicates off the queue. **Correctness never depends on it.** If Redis is unavailable, deduplication fails open and PostgreSQL carries the guarantee.
+Redis is an optimisation that keeps duplicates off the queue. **Correctness never depends on it:** if a key is lost, PostgreSQL still applies the payment once. Availability does depend on it. The rate limiter and the claim both need Redis, so the edge answers `503` while Redis is down rather than accepting payments unchecked.
 
 ### 2. Double-entry bookkeeping in integer minor units
 
@@ -74,8 +74,8 @@ sequenceDiagram
     Edge->>Redis: SET idem:{key} PROCESSING NX EX 300
 
     alt Key already claimed
-        Redis-->>Edge: nil
-        Edge-->>Client: 202 Accepted (duplicate, not enqueued)
+        Redis-->>Edge: Stored record
+        Edge-->>Client: 409, 202, 200 or 422 (not enqueued)
     else Key claimed
         Redis-->>Edge: OK
         Edge->>SQS: SendMessage
@@ -129,9 +129,9 @@ The message is deleted only after the database transaction ends. A crash before 
 
 **Redis can forget.** Keys can disappear through eviction, failover, or the 300-second TTL, which is far shorter than SQS message retention. The result is extra queue traffic and a wasted database round trip, not a double charge. We run Redis with `noeviction`, keep idempotency keys apart from cache data, and alert on memory. A rising rate of Layer 2 conflicts is the signal that Layer 1 is degrading.
 
-**A key can be reused with a different payload.** Silently treating that as a duplicate would hide a client bug. The ledger compares the stored accounts, amount, and currency with the incoming request, and raises an alert on a mismatch.
+**A key can be reused with a different payload.** Silently treating that as a duplicate would hide a client bug. The edge compares the accounts, amount, and currency with the stored record and answers `422` on a mismatch. After the 300-second TTL the edge no longer has that record, so the request is accepted with `202`; the ledger then keeps the original payment and logs a warning. A client in that position finds the original with `GET /v1/payments?idempotencyKey=`.
 
-**Append-only is currently a convention.** The schema does not enforce it. Before production, the application role should lose `UPDATE` and `DELETE` on `ledger_entries`.
+**Append-only is enforced by a trigger, not by permissions.** The trigger rejects `UPDATE` and `DELETE` on `ledger_entries`, but the application still connects as the table owner, which could drop the trigger or run `TRUNCATE`. Before production, it should use a role without those rights.
 
 **Hot accounts serialise.** Lock ordering prevents deadlocks, not queues. Every payment to a large merchant's settlement account waits for the same row, so throughput on that account is capped at roughly `1 / lock hold time`. If the lock is held for 5 ms, that is about 200 transfers per second, however many consumers we add. Waiting transactions also hold pooled connections, so one busy merchant can slow everyone else.
 

@@ -85,6 +85,7 @@ public class LedgerService {
                         rs.getString("id"),
                         rs.getLong("balance_minor"),
                         rs.getString("currency")))
+                .list()
                 .stream()
                 .collect(Collectors.toMap(AccountRow::id, Function.identity()));
     }
@@ -162,10 +163,11 @@ public class LedgerService {
                 .update();
     }
 
+    /** clock_timestamp(), not NOW(): NOW() is the transaction start, so it would always equal created_at. */
     private void settle(UUID transactionId, SettledStatus status, String failureReason) {
         jdbc.sql("""
                         UPDATE transactions
-                        SET status = ?, failure_reason = ?, updated_at = NOW()
+                        SET status = ?, failure_reason = ?, updated_at = clock_timestamp()
                         WHERE id = ?
                         """)
                 .param(status.name())

@@ -8,7 +8,7 @@ spring:
   application:
     name: core-ledger-java
   datasource:
-    # Docker Compose maps host ${POSTGRES_HOST_PORT:15432} -> Postgres; default DB matches infra init.sql (hpg_ledger).
+    # Docker Compose maps host ${POSTGRES_HOST_PORT:15432} -> Postgres.
     url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_HOST_PORT:15432}/${POSTGRES_DB:hpg_ledger}
     username: ${POSTGRES_USER:hpg}
     password: ${POSTGRES_PASSWORD:hpg_local_dev}
@@ -23,6 +23,11 @@ spring:
         # Seconds. Frees a thread stuck on a dead connection, which a query timeout cannot do.
         connectTimeout: 5
         socketTimeout: 15
+  flyway:
+    # Databases created by the old init.sql have the V1 schema but no history: adopt them at V1, then apply the rest.
+    baseline-on-migrate: true
+    baseline-version: 1
+    connect-retries: 10
   data:
     redis:
       host: ${REDIS_HOST:localhost}

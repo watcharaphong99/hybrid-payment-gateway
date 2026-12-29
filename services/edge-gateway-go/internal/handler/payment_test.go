@@ -198,6 +198,22 @@ func TestCreatePayment(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	terms := &model.PaymentTerms{FromAccountID: "acc_001", ToAccountID: "acc_002", AmountMinor: 1000, Currency: "THB"}
+	rejected := model.PaymentResponse{
+		TransactionID: "txn-failed-001",
+		Status:        model.StatusFailed,
+		FailureReason: "insufficient funds",
+	}
+	failedExisting, err := model.IdempotencyRecord{
+		Status:        model.StatusFailed,
+		TransactionID: rejected.TransactionID,
+		Payment:       terms,
+		Response:      &rejected,
+	}.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	tests := []struct {
 		name       string
 		idemKey    string
@@ -255,6 +271,9 @@ func TestCreatePayment(t *testing.T) {
 				}
 				if before.Status != model.StatusProcessing || after.Status != model.StatusEnqueued {
 					t.Fatalf("transition = %s -> %s, want PROCESSING -> ENQUEUED", before.Status, after.Status)
+				}
+				if before.Payment == nil || *before.Payment != *terms || after.Payment == nil || *after.Payment != *terms {
+					t.Fatalf("stored terms = %+v -> %+v, want %+v", before.Payment, after.Payment, *terms)
 				}
 			},
 		},
@@ -397,6 +416,42 @@ func TestCreatePayment(t *testing.T) {
 				_, claim, enqueued, release := st.calls()
 				if claim != 1 || enqueued != 0 || release != 0 {
 					t.Fatalf("store calls claim=%d enqueued=%d release=%d", claim, enqueued, release)
+				}
+			},
+		},
+		{
+			name:    "duplicate when failed returns 200 with the reason",
+			idemKey: "idem-dup-failed",
+			body:    validPaymentBody,
+			prepare: func(st *mockStore, prod *mockProducer) {
+				st.allowResult = true
+				st.claimExisting = bytes.Clone(failedExisting)
+			},
+			wantStatus: http.StatusOK,
+			assert: func(t *testing.T, rr *httptest.ResponseRecorder, st *mockStore, prod *mockProducer) {
+				if resp := decodePaymentResponse(t, rr); resp != rejected {
+					t.Fatalf("response = %+v, want %+v", resp, rejected)
+				}
+				if prod.calls() != 0 {
+					t.Fatalf("publish calls = %d, want 0", prod.calls())
+				}
+			},
+		},
+		{
+			name:    "key reused for a different payment returns 422",
+			idemKey: "idem-reused",
+			body:    `{"from_account_id":"acc_001","to_account_id":"acc_002","amount_minor":9999,"currency":"THB"}`,
+			prepare: func(st *mockStore, prod *mockProducer) {
+				st.allowResult = true
+				st.claimExisting = bytes.Clone(failedExisting)
+			},
+			wantStatus: http.StatusUnprocessableEntity,
+			assert: func(t *testing.T, rr *httptest.ResponseRecorder, st *mockStore, prod *mockProducer) {
+				if got := decodeError(t, rr); got != "Idempotency-Key was already used for a different payment" {
+					t.Fatalf("error = %q", got)
+				}
+				if prod.calls() != 0 {
+					t.Fatalf("publish calls = %d, want 0", prod.calls())
 				}
 			},
 		},

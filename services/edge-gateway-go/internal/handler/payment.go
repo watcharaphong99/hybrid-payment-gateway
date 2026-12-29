@@ -133,10 +133,12 @@ func (h *PaymentHandler) createPayment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	transactionID := uuid.NewString()
+	terms := model.PaymentTerms(req)
 
 	processingRecord, err := model.IdempotencyRecord{
 		Status:        model.StatusProcessing,
 		TransactionID: transactionID,
+		Payment:       &terms,
 	}.Marshal()
 	if err != nil {
 		h.log.Error("marshal idempotency record", slog.String("error", err.Error()))
@@ -155,8 +157,7 @@ func (h *PaymentHandler) createPayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !claimed {
-		outcome = "duplicate"
-		h.respondExistingIdempotency(w, existing)
+		outcome = h.respondExistingIdempotency(w, existing, terms)
 		return
 	}
 
@@ -195,6 +196,7 @@ func (h *PaymentHandler) createPayment(w http.ResponseWriter, r *http.Request) {
 	enqueuedRecord, err := model.IdempotencyRecord{
 		Status:        model.StatusEnqueued,
 		TransactionID: transactionID,
+		Payment:       &terms,
 		Response:      &accepted,
 	}.Marshal()
 	if err != nil {
@@ -216,11 +218,18 @@ func (h *PaymentHandler) createPayment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, accepted)
 }
 
-func (h *PaymentHandler) respondExistingIdempotency(w http.ResponseWriter, existing []byte) {
+// respondExistingIdempotency answers a reused key and returns the outcome to record in metrics.
+func (h *PaymentHandler) respondExistingIdempotency(w http.ResponseWriter, existing []byte, terms model.PaymentTerms) string {
 	rec, err := model.ParseIdempotencyRecord(existing)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, errorResponse{Error: "idempotency key in use"})
-		return
+		return "duplicate"
+	}
+	if rec.ConflictsWith(terms) {
+		writeJSON(w, http.StatusUnprocessableEntity, errorResponse{
+			Error: "Idempotency-Key was already used for a different payment",
+		})
+		return "client_error"
 	}
 
 	switch rec.Status {
@@ -230,15 +239,13 @@ func (h *PaymentHandler) respondExistingIdempotency(w http.ResponseWriter, exist
 			TransactionID: rec.TransactionID,
 			Status:        model.StatusProcessing,
 		})
-	case model.StatusCompleted:
-		if rec.Response != nil {
-			writeJSON(w, http.StatusOK, rec.Response)
-			return
+	case model.StatusCompleted, model.StatusFailed:
+		// 200 means the outcome is final; the body says which one it is.
+		resp := rec.Response
+		if resp == nil {
+			resp = &model.PaymentResponse{TransactionID: rec.TransactionID, Status: rec.Status}
 		}
-		writeJSON(w, http.StatusOK, model.PaymentResponse{
-			TransactionID: rec.TransactionID,
-			Status:        model.StatusCompleted,
-		})
+		writeJSON(w, http.StatusOK, resp)
 	case model.StatusProcessing:
 		writeJSON(w, http.StatusConflict, model.PaymentResponse{
 			TransactionID: rec.TransactionID,
@@ -247,6 +254,7 @@ func (h *PaymentHandler) respondExistingIdempotency(w http.ResponseWriter, exist
 	default:
 		writeJSON(w, http.StatusConflict, errorResponse{Error: "idempotency key in use"})
 	}
+	return "duplicate"
 }
 
 // releaseIdempotencyKey runs cleanup in a detached context so it survives client disconnect.

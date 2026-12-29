@@ -6,6 +6,7 @@ import com.hybridpaymentgateway.ledger.config.HybridProperties;
 import com.hybridpaymentgateway.ledger.domain.PaymentCommand;
 import com.hybridpaymentgateway.ledger.domain.PaymentMessage;
 import com.hybridpaymentgateway.ledger.domain.ProcessOutcome;
+import com.hybridpaymentgateway.ledger.service.DatabaseProbe;
 import com.hybridpaymentgateway.ledger.service.IdempotencyCacheService;
 import com.hybridpaymentgateway.ledger.service.LedgerService;
 import com.hybridpaymentgateway.ledger.service.PaymentSideEffectsService;
@@ -31,6 +32,9 @@ import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
  * <p>A message is deleted only once its outcome is known. Any unexpected failure leaves it on the queue, where SQS
  * redelivers it and eventually moves it to the DLQ.
  *
+ * <p>While the database is unreachable nothing is received at all. Every receive counts towards the DLQ limit, so
+ * polling through an outage would move the whole backlog there within a few visibility timeouts.
+ *
  * <p>This is a {@link SmartLifecycle} rather than a {@code @PreDestroy} hook because the Redis connection factory is
  * itself a lifecycle bean and is stopped before any {@code @PreDestroy} runs. The default phase starts last and stops
  * first, so Redis, S3 and the database are all still usable while in-flight messages drain.
@@ -40,6 +44,7 @@ public class SqsPaymentPoller implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(SqsPaymentPoller.class);
     private static final Duration RECEIVE_BACKOFF = Duration.ofSeconds(2);
+    private static final Duration DATABASE_BACKOFF = Duration.ofSeconds(2);
     private static final Duration DELETE_TIMEOUT = Duration.ofSeconds(3);
 
     private final SqsClient sqsClient;
@@ -49,9 +54,12 @@ public class SqsPaymentPoller implements SmartLifecycle {
     private final LedgerService ledgerService;
     private final PaymentSideEffectsService sideEffects;
     private final IdempotencyCacheService idempotencyCache;
+    private final DatabaseProbe database;
     private final Semaphore permits;
 
     private volatile boolean running;
+    /** Set by a worker whose payment failed; the poll thread checks the database before it receives again. */
+    private volatile boolean databaseSuspect;
     private Thread pollThread;
     private ExecutorService workers;
 
@@ -61,7 +69,8 @@ public class SqsPaymentPoller implements SmartLifecycle {
             ObjectMapper objectMapper,
             LedgerService ledgerService,
             PaymentSideEffectsService sideEffects,
-            IdempotencyCacheService idempotencyCache) {
+            IdempotencyCacheService idempotencyCache,
+            DatabaseProbe database) {
         this.sqsClient = sqsClient;
         this.sqs = properties.sqs();
         this.poller = properties.poller();
@@ -69,6 +78,7 @@ public class SqsPaymentPoller implements SmartLifecycle {
         this.ledgerService = ledgerService;
         this.sideEffects = sideEffects;
         this.idempotencyCache = idempotencyCache;
+        this.database = database;
         this.permits = new Semaphore(poller.maxConcurrency());
     }
 
@@ -107,6 +117,10 @@ public class SqsPaymentPoller implements SmartLifecycle {
             int reserved = 0;
             try {
                 reserved = reservePermits();
+                awaitDatabase();
+                if (!running) {
+                    return;
+                }
                 for (Message message : receive(reserved)) {
                     workers.execute(() -> {
                         try {
@@ -141,6 +155,26 @@ public class SqsPaymentPoller implements SmartLifecycle {
         return reserved;
     }
 
+    /** Runs after permits are reserved, because a failing worker raises the flag before it releases its permit. */
+    private void awaitDatabase() throws InterruptedException {
+        boolean paused = false;
+        while (running && databaseSuspect) {
+            databaseSuspect = false;
+            if (database.isReachable()) {
+                break;
+            }
+            databaseSuspect = true;
+            if (!paused) {
+                log.warn("database unreachable; receiving paused");
+                paused = true;
+            }
+            Thread.sleep(DATABASE_BACKOFF);
+        }
+        if (paused && running) {
+            log.info("database reachable again; receiving resumed");
+        }
+    }
+
     private List<Message> receive(int maxMessages) {
         return sqsClient.receiveMessage(ReceiveMessageRequest.builder()
                         .queueUrl(sqs.queueUrl())
@@ -156,13 +190,22 @@ public class SqsPaymentPoller implements SmartLifecycle {
             PaymentMessage payload = parse(message);
             PaymentCommand command = payload == null ? null : validate(message, payload);
             if (command != null) {
-                ProcessOutcome outcome = ledgerService.processPayment(command);
+                ProcessOutcome outcome = settle(command);
                 sideEffects.apply(outcome);
                 log.info("processed payment transaction_id={} outcome={}", outcome.transactionId(), outcome.status());
             }
             deleteMessage(message);
         } catch (Exception ex) {
             log.error("processing failed; leaving message for redelivery message_id={}", message.messageId(), ex);
+        }
+    }
+
+    private ProcessOutcome settle(PaymentCommand command) {
+        try {
+            return ledgerService.processPayment(command);
+        } catch (RuntimeException ex) {
+            databaseSuspect = true;
+            throw ex;
         }
     }
 
@@ -183,17 +226,18 @@ public class SqsPaymentPoller implements SmartLifecycle {
         } catch (IllegalArgumentException ex) {
             log.warn("invalid payment rejected message_id={} transaction_id={} reason={}",
                     message.messageId(), payload.transactionId(), ex.getMessage());
-            publishRejection(payload);
+            publishRejection(payload, ex.getMessage());
             return null;
         }
     }
 
-    private void publishRejection(PaymentMessage payload) {
+    private void publishRejection(PaymentMessage payload, String reason) {
         if (payload.idempotencyKey() == null || payload.transactionId() == null) {
             return;
         }
         try {
-            idempotencyCache.writeRejected(payload.idempotencyKey().trim(), UUID.fromString(payload.transactionId()));
+            idempotencyCache.writeRejected(
+                    payload.idempotencyKey().trim(), UUID.fromString(payload.transactionId()), reason);
         } catch (IllegalArgumentException ex) {
             log.warn("rejection not published: invalid transaction_id={}", payload.transactionId());
         }
